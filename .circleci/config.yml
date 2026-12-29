@@ -1,0 +1,66 @@
+version: 2.1
+
+# Release is tag-driven: pushing vX.Y.Z builds the image and pushes it to GAR.
+# Branch commits only get a build smoke test, nothing is published from a branch.
+filters: &filters-semver-tag
+  tags:
+    only: /^v\d+\.\d+\.\d+$/
+  branches:
+    ignore: /.*/
+
+workflows:
+  version: 2
+
+  on_every_commit:
+    jobs:
+      - docker_build_test
+
+  release_on_tag:
+    jobs:
+      - build_prod_image:
+          context: "prod.chainstack | GCP"
+          filters: *filters-semver-tag
+
+jobs:
+  docker_build_test:
+    docker:
+      - image: chainstack/builder:latest
+    resource_class: small
+    steps:
+      - checkout
+      - setup_remote_docker:
+          version: default
+      - run:
+          name: Build image (no push)
+          command: |
+            DOCKER_BUILDKIT=1 docker build \
+              --progress=plain \
+              --platform linux/amd64 \
+              -f ./Dockerfile .
+
+  build_prod_image:
+    docker:
+      - image: chainstack/builder:latest
+    resource_class: small
+    steps:
+      - checkout
+      - setup_remote_docker:
+          version: default
+      - run:
+          # No `set -x` here: it would print the service account key to the job log.
+          name: gcloud routine
+          command: |
+            printf '%s' "$GCLOUD_SERVICE_KEY" > /gcloud-service-key.json
+            gcloud auth activate-service-account --key-file=/gcloud-service-key.json
+            gcloud --quiet config set project "${GOOGLE_PROJECT_ID}"
+            gcloud auth configure-docker "${GOOGLE_GAR_HOSTNAME}" --quiet
+      - run:
+          name: Build and push image
+          command: |
+            IMAGE="${GOOGLE_GAR_HOSTNAME}/${GOOGLE_PROJECT_ID}/${GOOGLE_GAR_REPOSITORY}/postgres-exporter:${CIRCLE_TAG}"
+            DOCKER_BUILDKIT=1 docker build \
+              --progress=plain \
+              --platform linux/amd64 \
+              -t "${IMAGE}" \
+              -f ./Dockerfile .
+            docker push "${IMAGE}"
